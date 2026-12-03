@@ -100,6 +100,13 @@ public class Module extends XposedModule implements IconSync.Host {
     private static volatile boolean prewarming;
     private static boolean coldGesture;
     private static float gestureX, gestureY;
+
+    // Circle to Search: recognize a stationary long press on the bottom navigation handle.
+    private boolean c2sTracking;
+    private boolean c2sTriggered;
+    private float c2sDownX, c2sDownY;
+    private final Runnable c2sLongPress = this::triggerContextualSearch;
+
     private static Method getLauncher;
     private static boolean prewarmArmed;
 
@@ -387,6 +394,7 @@ public class Module extends XposedModule implements IconSync.Host {
         });
         hook(nav.getDeclaredMethod("onTouchEvent", MotionEvent.class)).intercept(chain -> {
             MotionEvent ev = (MotionEvent) chain.getArg(0);
+            if (trackContextualSearch(ev)) return true;
             int a = ev.getActionMasked();
             if (a == MotionEvent.ACTION_UP && heldUp == null && !replayingUp && proxyMode() && !homeGesture
                     && IconSync.homeTurned // (only then is there that wait; anywhere else this would just delay the swipe)
@@ -818,15 +826,97 @@ public class Module extends XposedModule implements IconSync.Host {
         Method consumer = cls("com.miui.home.recents.NavStubView")
                 .getDeclaredMethod("onInputConsumerEvent", MotionEvent.class);
         hook(consumer).intercept(chain -> {
+            MotionEvent ev = (MotionEvent) chain.getArg(0);
+            if (trackContextualSearch(ev)) return true;
             if (!proxyMode()) return chain.proceed();
             // recents takes its own touches; everything else would land on MiuiHome's hidden desktop
             String type = lastAnimType;
             Activity a = launcherRef.get();
             if ((type != null && type.startsWith("CLOSE_TO_RECENTS")) || a == null || inOverview(a)
                     || SystemClock.uptimeMillis() - recentsAt < 1500) return chain.proceed();
-            pictureTouch((MotionEvent) chain.getArg(0));
+            pictureTouch(ev);
             return true;
         });
+    }
+
+    /**
+     * HyperOS may route the navigation-handle stream through either NavStubView touch entry point.
+     * Recreate the long-press entry point here and ask Android's Contextual Search service to launch
+     * Circle to Search. Only the centered bottom handle area is eligible; moving cancels the timer.
+     */
+    private boolean trackContextualSearch(MotionEvent ev) {
+        int action = ev.getActionMasked();
+
+        // Once launched, consume the rest of this pointer stream so it cannot also become a home swipe.
+        if (c2sTriggered) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                c2sTriggered = false;
+                c2sTracking = false;
+                return true;
+            }
+            if (action != MotionEvent.ACTION_DOWN) return true;
+            // A new DOWN also clears a stale stream if the previous one was interrupted by the system.
+            c2sTriggered = false;
+            c2sTracking = false;
+        }
+
+        if (action == MotionEvent.ACTION_DOWN) {
+            main.removeCallbacks(c2sLongPress);
+            c2sTracking = false;
+            if (proxyMode() && isNavigationHandleDown(ev)) {
+                c2sTracking = true;
+                c2sDownX = ev.getRawX();
+                c2sDownY = ev.getRawY();
+                main.postDelayed(c2sLongPress, android.view.ViewConfiguration.getLongPressTimeout());
+            }
+        } else if (action == MotionEvent.ACTION_MOVE && c2sTracking) {
+            Application app = currentApplication();
+            float slop = app == null ? 12f : android.view.ViewConfiguration.get(app).getScaledTouchSlop();
+            if (Math.hypot(ev.getRawX() - c2sDownX, ev.getRawY() - c2sDownY) > slop) {
+                main.removeCallbacks(c2sLongPress);
+                c2sTracking = false;
+            }
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            main.removeCallbacks(c2sLongPress);
+            c2sTracking = false;
+        }
+        return false;
+    }
+
+    private boolean isNavigationHandleDown(MotionEvent ev) {
+        Application app = currentApplication();
+        if (app == null) return false;
+        try {
+            Rect bounds = app.getSystemService(WindowManager.class).getMaximumWindowMetrics().getBounds();
+            if (bounds.width() >= bounds.height()) return false;
+            float density = app.getResources().getDisplayMetrics().density;
+            float centerX = bounds.exactCenterX();
+            return Math.abs(ev.getRawX() - centerX) <= 96f * density
+                    && ev.getRawY() >= bounds.bottom - 72f * density;
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "could not identify the navigation-handle area", t);
+            return false;
+        }
+    }
+
+    private void triggerContextualSearch() {
+        if (!c2sTracking || !proxyMode()) return;
+        Application app = currentApplication();
+        if (app == null) {
+            c2sTracking = false;
+            return;
+        }
+        try {
+            Object manager = app.getSystemService("contextual_search");
+            if (manager == null) throw new IllegalStateException("Contextual Search manager is unavailable");
+            Method start = manager.getClass().getMethod("startContextualSearch", int.class);
+            start.invoke(manager, 1); // ENTRYPOINT_LONG_PRESS_NAV_HANDLE
+            c2sTriggered = true;
+            log(Log.INFO, TAG, "Circle to Search requested from navigation-handle long press");
+        } catch (Throwable t) {
+            c2sTracking = false;
+            log(Log.ERROR, TAG, "Circle to Search invocation failed", t);
+        }
     }
 
     /**
